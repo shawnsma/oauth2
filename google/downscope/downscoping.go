@@ -42,6 +42,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -53,6 +54,7 @@ const (
 	universeDomainPlaceholder       = "UNIVERSE_DOMAIN"
 	identityBindingEndpointTemplate = "https://sts.UNIVERSE_DOMAIN/v1/token"
 	defaultUniverseDomain           = "googleapis.com"
+	universeDomainEnvVar            = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 )
 
 type accessBoundary struct {
@@ -117,7 +119,8 @@ type DownscopingConfig struct {
 	// There can be a maximum of 10 AccessBoundaryRules.
 	Rules []AccessBoundaryRule
 	// UniverseDomain is the default service domain for a given Cloud universe.
-	// When RootSource is set, it sets where the token exchange occurs.
+	// When RootSource is set, it sets where the token exchange occurs. When empty,
+	// it falls back to the GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable
 	// When RootCredentials is set, it is optional.
 	UniverseDomain string
 }
@@ -151,10 +154,13 @@ func (dts downscopingTokenSource) rootSource() oauth2.TokenSource {
 // universeDomain returns the universe domain in which the token exchange occurs.
 func (dts downscopingTokenSource) universeDomain() (string, error) {
 	if dts.config.RootCredentials == nil {
-		if dts.config.UniverseDomain == "" {
-			return defaultUniverseDomain, nil
+		if dts.config.UniverseDomain != "" {
+			return dts.config.UniverseDomain, nil
 		}
-		return dts.config.UniverseDomain, nil
+		if envUD := os.Getenv(universeDomainEnvVar); envUD != "" {
+			return envUD, nil
+		}
+		return defaultUniverseDomain, nil
 	}
 	ud, err := dts.config.RootCredentials.GetUniverseDomain()
 	if err != nil {

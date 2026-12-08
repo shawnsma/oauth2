@@ -76,6 +76,7 @@ func staticUniverse(ud string) func() (string, error) {
 }
 
 func Test_DownscopedTokenSource(t *testing.T) {
+	t.Setenv(universeDomainEnvVar, "")
 	sts := &fakeSTS{t: t}
 	root := &countingTokenSource{}
 	dts, err := NewTokenSource(sts.context(), DownscopingConfig{
@@ -154,6 +155,7 @@ func TestToken_UniverseDomain(t *testing.T) {
 		useRootCredentials bool
 		sourceUDP          func() (string, error)
 		confUniverseDomain string
+		envUniverseDomain  string
 		wantURL            string
 	}{
 		{
@@ -189,9 +191,28 @@ func TestToken_UniverseDomain(t *testing.T) {
 			confUniverseDomain: "googleapis.com",
 			wantURL:            "https://sts.googleapis.com/v1/token",
 		},
+		{
+			name:              "root_source_env_universe_domain",
+			envUniverseDomain: "env.example.com",
+			wantURL:           "https://sts.env.example.com/v1/token",
+		},
+		{
+			name:               "root_source_explicit_overrides_env_universe_domain",
+			envUniverseDomain:  "env.example.com",
+			confUniverseDomain: "example.com",
+			wantURL:            "https://sts.example.com/v1/token",
+		},
+		{
+			name:               "root_credentials_ignores_env_universe_domain",
+			useRootCredentials: true,
+			sourceUDP:          staticUniverse("example.com"),
+			envUniverseDomain:  "env.example.com",
+			wantURL:            "https://sts.example.com/v1/token",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(universeDomainEnvVar, tt.envUniverseDomain)
 			sts := &fakeSTS{t: t}
 			root := &countingTokenSource{}
 			conf := DownscopingConfig{Rules: standardRules, UniverseDomain: tt.confUniverseDomain}
