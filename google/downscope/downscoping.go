@@ -32,6 +32,10 @@ token with the requested configuration, and then pass it back to the token
 consumer. These downscoped access tokens can then be used to access Google
 Storage resources. For instance, you can create a NewClient from the
 "cloud.google.com/go/storage" package and pass in option.WithTokenSource(yourTokenSource))
+
+For callers outside the default "googleapis.com" universe, prefer
+[cloud.google.com/go/auth/credentials/downscope], which operates on credentials
+carrying universe domain metadata.
 */
 package downscope
 
@@ -42,19 +46,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 )
 
 const (
 	universeDomainPlaceholder       = "UNIVERSE_DOMAIN"
 	identityBindingEndpointTemplate = "https://sts.UNIVERSE_DOMAIN/v1/token"
 	defaultUniverseDomain           = "googleapis.com"
-	universeDomainEnvVar            = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 )
 
 type accessBoundary struct {
@@ -103,15 +104,8 @@ type downscopedTokenResponse struct {
 type DownscopingConfig struct {
 	// RootSource is the TokenSource used to create the downscoped token.
 	// The downscoped token therefore has some subset of the accesses of
-	// the original RootSource. Since it carries no universe domain, prefer
-	// RootCredentials or set UniverseDomain when outside "googleapis.com".
-	// Exactly one of RootSource or RootCredentials must be set.
+	// the original RootSource.
 	RootSource oauth2.TokenSource
-	// RootCredentials are the credentials used to create the downscoped token.
-	// The root token is obtained from RootCredentials.TokenSource and the token
-	// exchange occurs in the domain RootCredentials.GetUniverseDomain returns.
-	// Exactly one of RootSource or RootCredentials must be set.
-	RootCredentials *google.Credentials
 	// Rules defines the accesses held by the new
 	// downscoped Token. One or more AccessBoundaryRules are required to
 	// define permissions for the new downscoped token. Each one defines an
@@ -119,19 +113,22 @@ type DownscopingConfig struct {
 	// There can be a maximum of 10 AccessBoundaryRules.
 	Rules []AccessBoundaryRule
 	// UniverseDomain is the default service domain for a given Cloud universe.
-	// When RootSource is set, it sets where the token exchange occurs. When empty,
-	// it falls back to the GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable
-	// When RootCredentials is set, it is optional.
+	// The default value is "googleapis.com". Optional.
+	//
+	// Since RootSource is an oauth2.TokenSource and does not carry universe domain
+	// metadata, callers using credentials from a non-default universe must set this
+	// field explicitly to avoid sending the root token to sts.googleapis.com, or,
+	// preferably, migrate to [cloud.google.com/go/auth/credentials/downscope].
 	UniverseDomain string
 }
 
-// identityBindingEndpoint returns the identity binding endpoint for the
-// given universe domain.
-func identityBindingEndpoint(universeDomain string) string {
-	if universeDomain == "" {
-		universeDomain = defaultUniverseDomain
+// identityBindingEndpoint returns the identity binding endpoint with the
+// configured universe domain.
+func (dc *DownscopingConfig) identityBindingEndpoint() string {
+	if dc.UniverseDomain == "" {
+		return strings.Replace(identityBindingEndpointTemplate, universeDomainPlaceholder, defaultUniverseDomain, 1)
 	}
-	return strings.Replace(identityBindingEndpointTemplate, universeDomainPlaceholder, universeDomain, 1)
+	return strings.Replace(identityBindingEndpointTemplate, universeDomainPlaceholder, dc.UniverseDomain, 1)
 }
 
 // A downscopingTokenSource is used to retrieve a downscoped token with restricted
@@ -141,49 +138,15 @@ type downscopingTokenSource struct {
 	ctx context.Context
 	// config holds the information necessary to generate a downscoped Token.
 	config DownscopingConfig
-}
-
-// rootSource returns the TokenSource that provides the root token.
-func (dts downscopingTokenSource) rootSource() oauth2.TokenSource {
-	if dts.config.RootCredentials != nil {
-		return dts.config.RootCredentials.TokenSource
-	}
-	return dts.config.RootSource
-}
-
-// universeDomain returns the universe domain in which the token exchange occurs.
-func (dts downscopingTokenSource) universeDomain() (string, error) {
-	if dts.config.RootCredentials == nil {
-		if dts.config.UniverseDomain != "" {
-			return dts.config.UniverseDomain, nil
-		}
-		if envUD := os.Getenv(universeDomainEnvVar); envUD != "" {
-			return envUD, nil
-		}
-		return defaultUniverseDomain, nil
-	}
-	ud, err := dts.config.RootCredentials.GetUniverseDomain()
-	if err != nil {
-		return "", fmt.Errorf("downscope: unable to determine universe domain: %w", err)
-	}
-
-	// Verify universe domain is consistent between token credentials and config.
-	if dts.config.UniverseDomain != "" && dts.config.UniverseDomain != ud {
-		return "", fmt.Errorf("downscope: universe domain mismatch between RootCredentials (%q) and config (%q)", ud, dts.config.UniverseDomain)
-	}
-	return ud, nil
+	// identityBindingEndpoint is the identity binding endpoint with the
+	// configured universe domain.
+	identityBindingEndpoint string
 }
 
 // NewTokenSource returns a configured downscopingTokenSource.
 func NewTokenSource(ctx context.Context, conf DownscopingConfig) (oauth2.TokenSource, error) {
-	if conf.RootSource == nil && conf.RootCredentials == nil {
-		return nil, fmt.Errorf("downscope: one of RootSource or RootCredentials must be set")
-	}
-	if conf.RootSource != nil && conf.RootCredentials != nil {
-		return nil, fmt.Errorf("downscope: only one of RootSource or RootCredentials may be set")
-	}
-	if conf.RootCredentials != nil && conf.RootCredentials.TokenSource == nil {
-		return nil, fmt.Errorf("downscope: RootCredentials.TokenSource cannot be nil")
+	if conf.RootSource == nil {
+		return nil, fmt.Errorf("downscope: rootSource cannot be nil")
 	}
 	if len(conf.Rules) == 0 {
 		return nil, fmt.Errorf("downscope: length of AccessBoundaryRules must be at least 1")
@@ -200,8 +163,9 @@ func NewTokenSource(ctx context.Context, conf DownscopingConfig) (oauth2.TokenSo
 		}
 	}
 	return downscopingTokenSource{
-		ctx:    ctx,
-		config: conf,
+		ctx:                     ctx,
+		config:                  conf,
+		identityBindingEndpoint: conf.identityBindingEndpoint(),
 	}, nil
 }
 
@@ -211,12 +175,6 @@ func NewTokenSource(ctx context.Context, conf DownscopingConfig) (oauth2.TokenSo
 // TokenSource struct with the Token held by the StaticTokenSource and wrap
 // that TokenSource in an oauth2.ReuseTokenSource.
 func (dts downscopingTokenSource) Token() (*oauth2.Token, error) {
-	// Resolve universe domain before root token is obtained.
-	ud, err := dts.universeDomain()
-	if err != nil {
-		return nil, err
-	}
-	endpoint := identityBindingEndpoint(ud)
 
 	downscopedOptions := struct {
 		Boundary accessBoundary `json:"accessBoundary"`
@@ -226,7 +184,7 @@ func (dts downscopingTokenSource) Token() (*oauth2.Token, error) {
 		},
 	}
 
-	tok, err := dts.rootSource().Token()
+	tok, err := dts.config.RootSource.Token()
 	if err != nil {
 		return nil, fmt.Errorf("downscope: unable to obtain root token: %v", err)
 	}
@@ -244,7 +202,7 @@ func (dts downscopingTokenSource) Token() (*oauth2.Token, error) {
 	form.Add("options", string(b))
 
 	myClient := oauth2.NewClient(dts.ctx, nil)
-	resp, err := myClient.PostForm(endpoint, form)
+	resp, err := myClient.PostForm(dts.identityBindingEndpoint, form)
 	if err != nil {
 		return nil, fmt.Errorf("unable to generate POST Request %v", err)
 	}
